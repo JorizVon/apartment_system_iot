@@ -85,6 +85,10 @@ const int MAX_SMS_QUEUE = 20;
 SMSMessage smsQueue[MAX_SMS_QUEUE];
 int smsQueueSize = 0;
 
+// --- Forward Declarations for Buzzer ---
+void playTone(int count, int durationMs, int pauseMs);
+void triggerErrorLoop();
+
 void setup() {
     Serial.begin(115200);
     delay(3000);
@@ -95,6 +99,10 @@ void setup() {
     pinMode(MODE_BUTTON, INPUT_PULLUP);
     pinMode(MODE_LED, OUTPUT);
     digitalWrite(MODE_LED, LOW);
+    
+    // Initialize Buzzer
+    pinMode(BUZZER, OUTPUT);
+    digitalWrite(BUZZER, LOW);
     
     rfidSerial.begin(9600, SERIAL_8N1, RDM6300_RX_PIN, RDM6300_TX_PIN);
     Serial.println("RFID Reader initialized");
@@ -115,6 +123,7 @@ void setup() {
         if (wifiManager.autoConnect("ESP32_ApartmentSystem")) {
             wifiConnected = true;
             Serial.println("WiFi connected: " + WiFi.localIP().toString());
+            playTone(1, 100, 0); // Short beep on WiFi connect
         } else {
             Serial.println("WiFi connect failed. Retrying...");
             delay(1000);
@@ -154,10 +163,9 @@ void setup() {
     
     // Check if modem failed to initialize
     if (!modemInitialized) {
+        // TRIGGER ERROR LOOP if modem failed at startup
         Serial.println("\n!!! SMS MODULE INITIALIZATION FAILED !!!");
-        Serial.println("AUTO-SWITCHING TO RFID REGISTRATION MODE");
-        smsModuleFailed = true;
-        currentMode = MODE_RFID_REGISTER;
+        triggerErrorLoop(); 
     }
     
     // System ready - do success blink pattern
@@ -174,6 +182,9 @@ void setup() {
     delay(200);
     digitalWrite(MODE_LED, LOW);
     
+    // Startup success sound
+    playTone(2, 100, 100);
+
     updateModeDisplay();
     Serial.println("\n=== SYSTEM READY ===");
     if (smsModuleFailed) {
@@ -222,6 +233,7 @@ void loop() {
             wifiConnected = true;
             systemReady = true;
             Serial.println("WiFi reconnected!");
+            playTone(1, 100, 0); // Reconnect beep
             updateModeDisplay();
         }
         lastWiFiCheck = currentTime;
@@ -230,17 +242,8 @@ void loop() {
     if (currentMode == MODE_SMS) {
         // Only process SMS if modem is initialized
         if (!modemInitialized) {
-            // Try to reinitialize modem periodically
-            static unsigned long lastModemRetry = 0;
-            if (currentTime - lastModemRetry >= 60000) { // Retry every minute
-                Serial.println("Attempting to reinitialize SMS module...");
-                initSIM7670G_Fast();
-                lastModemRetry = currentTime;
-                if (modemInitialized) {
-                    smsModuleFailed = false;
-                    Serial.println("SMS module successfully reconnected!");
-                }
-            }
+            // If modem is supposed to be working but isn't, trigger error loop
+            triggerErrorLoop();
         } else {
             processSMSQueue();
             
@@ -275,6 +278,59 @@ void loop() {
     }
     
     delay(100);
+}
+
+// ===== BUZZER FUNCTIONS =====
+
+// Helper to play different tones
+void playTone(int count, int durationMs, int pauseMs) {
+    for (int i = 0; i < count; i++) {
+        digitalWrite(BUZZER, HIGH);
+        delay(durationMs);
+        digitalWrite(BUZZER, LOW);
+        if (i < count - 1) {
+            delay(pauseMs);
+        }
+    }
+}
+
+// Loop until device changes mode (button press)
+void triggerErrorLoop() {
+    Serial.println("!!! ERROR: SMS Module Failed. Entering Alarm Loop. !!!");
+    Serial.println("Press BUTTON to switch to Card Registration Mode to stop alarm.");
+    
+    smsModuleFailed = true;
+    modemInitialized = false;
+    
+    while(true) {
+        // Rapid alarm beep
+        playTone(2, 50, 50); 
+        delay(200);
+        
+        // Blink LED rapidly
+        digitalWrite(MODE_LED, !digitalRead(MODE_LED));
+        
+        // Check for Button Press
+        if (digitalRead(MODE_BUTTON) == LOW) {
+            delay(50); // Debounce
+            if (digitalRead(MODE_BUTTON) == LOW) {
+                // User pressed button, switch to RFID mode
+                Serial.println("User intervention detected. Switching to RFID Registration Mode.");
+                currentMode = MODE_RFID_REGISTER;
+                
+                // Distinct sound for mode switch confirmation
+                playTone(3, 80, 50); 
+                
+                updateModeDisplay();
+                
+                // Wait until button is released
+                while(digitalRead(MODE_BUTTON) == LOW) { delay(10); }
+                
+                // Break the infinite loop
+                break;
+            }
+        }
+    }
 }
 
 // ===== MODE INDICATOR FUNCTION =====
@@ -353,15 +409,19 @@ void toggleMode() {
         Serial.println("SMS automation is PAUSED");
         Serial.println("Ready to scan RFID cards for registration");
         Serial.println("Mode Indicator: 3 blinks every 1.5 seconds");
+        
+        // Buzzer: Switch to RFID Mode (3 fast beeps)
+        playTone(3, 80, 50);
+        
     } else {
         if (smsModuleFailed && !modemInitialized) {
             Serial.println("\n!!! WARNING: SMS module not available !!!");
             Serial.println("Attempting to reconnect SMS module...");
             initSIM7670G_Fast();
             if (!modemInitialized) {
-                Serial.println("SMS reconnection failed. Staying in RFID mode.");
-                Serial.println("Try again later or check SMS module connection.");
-                return; // Stay in RFID mode
+                Serial.println("SMS reconnection failed. Triggering Error Loop.");
+                triggerErrorLoop();
+                return; // Will return as RFID mode if user exits loop
             }
             smsModuleFailed = false;
         }
@@ -371,6 +431,9 @@ void toggleMode() {
         Serial.println("SMS automation is ACTIVE");
         Serial.println("RFID registration is PAUSED");
         Serial.println("Mode Indicator: 2 blinks every 1.5 seconds");
+        
+        // Buzzer: Switch to Auto SMS Mode (2 medium beeps)
+        playTone(2, 200, 100);
     }
     
     // Reset mode blink counter
@@ -410,6 +473,9 @@ void clearDateChecks() {
         delay(200);
     }
     
+    // Buzzer: Clear Data Confirmation
+    playTone(1, 500, 0);
+
     // Resume mode indicator
     modeBlinkCount = 0;
     modeBlinkState = false;
@@ -489,6 +555,7 @@ String readRFIDTag() {
 void stageCardForRegistration(String tagID) {
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println("WiFi not connected. Cannot stage RFID tag.");
+        playTone(3, 200, 100); // Error sound
         return;
     }
 
@@ -518,18 +585,24 @@ void stageCardForRegistration(String tagID) {
         if (error) {
             Serial.print("JSON parse error: ");
             Serial.println(error.c_str());
+            playTone(3, 200, 100); // Error sound
         } else {
             const char* status = doc["status"];
             const char* message = doc["message"];
 
             if (strcmp(status, "success") == 0) {
                 Serial.println("OK: Card successfully staged for registration.");
+                // Buzzer: Registration Success (2 Happy short beeps)
+                playTone(2, 80, 60);
             } else {
                 Serial.println("ERROR from server: " + String(message));
+                // Buzzer: Already Registered or Logic Error (1 Long beep)
+                playTone(1, 1000, 0);
             }
         }
     } else {
         Serial.println("HTTP Error: " + String(httpCode));
+        playTone(3, 200, 100); // Error sound
     }
 
     http.end();
@@ -679,15 +752,9 @@ void processSMSQueue() {
         if (sendSMS_Fast(msg.phoneNumber, msg.message)) {
             logNotificationToDatabase_Fast(msg.email, msg.message, msg.type);
         } else {
-            Serial.println("SMS command FAILED. Marking SMS module as failed.");
-            smsModuleFailed = true;
-            modemInitialized = false;
-            // Auto-switch to RFID mode
-            Serial.println("AUTO-SWITCHING TO RFID REGISTRATION MODE");
-            currentMode = MODE_RFID_REGISTER;
-            modeBlinkCount = 0;
-            modeBlinkState = false;
-            lastModeBlink = millis();
+            Serial.println("SMS command FAILED. Triggering Error Loop.");
+            // Trigger loop until mode is changed
+            triggerErrorLoop();
             return; 
         }
         delay(smsDelay);
